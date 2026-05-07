@@ -1,0 +1,48 @@
+{
+  "name": "Akhilesh Waghmare",
+  "handle": "akhileshw",
+  "title": "Software Engineer",
+  "currentRole": "Game Producer at Trilitech",
+  "location": "India",
+  "command": "ssh hi.akhileshw.xyz",
+  "theme": "ember",
+  "tagline": "I build small, sharp software that feels fast, useful, and personal.",
+  "intro": [
+    "This is my SSH portfolio: no browser chrome, no page load budget, just a terminal-native visit.",
+    "Press 1 for links, t to switch themes, or q to leave."
+  ],
+  "asciiArt": [
+    "  ______   __        __        __ ",
+    " /      \\ /  |      /  |      /  |",
+    "/$$$$$$  |$$ |   __ $$ |____  $$/ ",
+    "$$ |__$$ |$$ |  /  |$$      \\ /  |",
+    "$$    $$ |$$ |_/$$/ $$$$$$$  |$$ |",
+    "$$$$$$$$ |$$   $$<  $$ |  $$ |$$ |",
+    "$$ |  $$ |$$$$$$  \\ $$ |  $$ |$$ |",
+    "$$ |  $$ |$$ | $$  |$$ |  $$ |$$ |",
+    "$$/   $$/ $$/   $$/ $$/   $$/ $$/ "
+  ],
+
+  "links": [
+    {
+      "label": "Website",
+      "value": "https://akhileshw.xyz"
+    },
+    {
+      "label": "Twitter",
+      "value": "https://x.com/theakhileshw"
+    },
+    {
+      "label": "LinkedIn",
+      "value": "http://linkedin.com/in/akhilesh-w"
+    },
+    {
+      "label": "GitHub",
+      "value": "https://github.com/akhileshw"
+    },
+    {
+      "label": "Email",
+      "value": "hello@akhileshw.xyz"
+    }
+  ]
+}
