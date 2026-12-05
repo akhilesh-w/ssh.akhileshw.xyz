@@ -18,6 +18,12 @@ const IDLE_TIMEOUT_MS = envInt("IDLE_TIMEOUT_SECONDS", 300) * 1000;
 const HANDSHAKE_TIMEOUT_MS = envInt("HANDSHAKE_TIMEOUT_SECONDS", 20) * 1000;
 const KEEPALIVE_INTERVAL_MS = envInt("KEEPALIVE_INTERVAL_SECONDS", 30) * 1000;
 const SHUTDOWN_GRACE_MS = envInt("SHUTDOWN_GRACE_SECONDS", 5) * 1000;
+// Connections over the caps above still get a short SSH session that only prints
+// a refusal message. Above these hard ceilings they are dropped at the TCP level,
+// so a flood cannot force unlimited key exchanges.
+const HARD_MAX_CONNECTIONS = envInt("HARD_MAX_CONNECTIONS", MAX_CONNECTIONS * 2);
+const HARD_MAX_CONNECTIONS_PER_IP = envInt("HARD_MAX_CONNECTIONS_PER_IP", MAX_CONNECTIONS_PER_IP ? MAX_CONNECTIONS_PER_IP + 3 : 0);
+const REFUSAL_TIMEOUT_MS = Math.max(1, envInt("REFUSAL_TIMEOUT_SECONDS", 5)) * 1000;
 
 function envInt(name, fallback) {
   const raw = process.env[name];
@@ -572,6 +578,57 @@ function tokenizeInput(input) {
   return tokens;
 }
 
+function decrement(map, key) {
+  const remaining = (map.get(key) || 1) - 1;
+  if (remaining > 0) map.set(key, remaining);
+  else map.delete(key);
+}
+
+// An over-cap client completes the handshake, then sees the refusal on its first
+// shell or exec channel. That is shown by OpenSSH regardless of LogLevel, unlike
+// text sent before the version line or a userauth banner. No PTY UI is rendered.
+function handleRefusedClient(client, remote, message) {
+  let answered = false;
+
+  client.on("error", (err) => {
+    log(`refused client ${remote} error: ${err.message}`);
+  });
+
+  client.on("authentication", (ctx) => ctx.accept());
+
+  client.on("ready", () => {
+    client.on("session", (accept, reject) => {
+      if (answered) {
+        reject();
+        return;
+      }
+
+      const session = accept();
+      session.on("error", () => {});
+      session.on("pty", (acceptPty) => {
+        if (acceptPty) acceptPty();
+      });
+      session.on("window-change", (acceptResize) => {
+        if (acceptResize) acceptResize();
+      });
+
+      const refuse = (acceptChannel) => {
+        if (answered) return;
+        answered = true;
+        const stream = acceptChannel();
+        stream.on("error", () => {});
+        stream.write(`\r\n${message}\r\n\r\n`);
+        stream.exit(1);
+        stream.end();
+        setTimeout(() => client.end(), 200).unref();
+      };
+
+      session.on("shell", refuse);
+      session.on("exec", refuse);
+    });
+  });
+}
+
 function startServer() {
   const config = loadConfig();
   const hostKey = ensureHostKey();
@@ -579,12 +636,23 @@ function startServer() {
   const clients = new Set();
   const apps = new Set();
   const connectionsByIp = new Map();
-  const pendingHandshakes = new Map();
+  const totalByIp = new Map();
+  const connections = new Map();
   let openConnections = 0;
+  let totalConnections = 0;
+  let droppedSinceLog = 0;
+  let lastDropLog = 0;
   let shuttingDown = false;
 
   const server = new Server({ hostKeys: [hostKey], keepaliveInterval: KEEPALIVE_INTERVAL_MS || undefined }, (client, info) => {
     const remote = `${info.ip}:${info.port}`;
+    const meta = connections.get(remote);
+
+    if (meta?.refusal) {
+      handleRefusedClient(client, remote, meta.refusal);
+      return;
+    }
+
     let sessionCount = 0;
     let shellTimer = null;
     clients.add(client);
@@ -602,8 +670,7 @@ function startServer() {
     client.on("authentication", (ctx) => ctx.accept());
 
     client.on("ready", () => {
-      clearTimeout(pendingHandshakes.get(remote));
-      pendingHandshakes.delete(remote);
+      if (meta) clearTimeout(meta.timer);
 
       // Authenticated clients that never open a shell (e.g. `ssh -N`) should not hold a slot forever.
       if (IDLE_TIMEOUT_MS) {
@@ -688,53 +755,67 @@ function startServer() {
   });
 
   // Own the TCP listener so connection caps and the handshake timeout apply
-  // before any SSH work (key exchange) is done for a socket.
+  // before any SSH work is done for a socket.
   const listener = net.createServer((socket) => {
     const ip = socket.remoteAddress || "unknown";
     const remote = `${ip}:${socket.remotePort}`;
     const perIp = connectionsByIp.get(ip) || 0;
+    const totalPerIp = totalByIp.get(ip) || 0;
 
     socket.on("error", () => {
       // Reported through the ssh2 client's error event once handed over.
     });
 
+    if (
+      shuttingDown ||
+      (HARD_MAX_CONNECTIONS && totalConnections >= HARD_MAX_CONNECTIONS) ||
+      (HARD_MAX_CONNECTIONS_PER_IP && totalPerIp >= HARD_MAX_CONNECTIONS_PER_IP)
+    ) {
+      socket.destroy();
+      droppedSinceLog += 1;
+      if (Date.now() - lastDropLog > 10000) {
+        log(`dropped ${droppedSinceLog} connection(s) at the hard ceiling (latest ${remote})`);
+        droppedSinceLog = 0;
+        lastDropLog = Date.now();
+      }
+      return;
+    }
+
     let refusal = null;
-    if (shuttingDown) {
-      refusal = "Server is restarting, please try again in a moment.";
-    } else if (MAX_CONNECTIONS && openConnections >= MAX_CONNECTIONS) {
+    if (MAX_CONNECTIONS && openConnections >= MAX_CONNECTIONS) {
       refusal = "Too many visitors right now, please try again in a minute.";
     } else if (MAX_CONNECTIONS_PER_IP && perIp >= MAX_CONNECTIONS_PER_IP) {
       refusal = `Too many connections from your address (max ${MAX_CONNECTIONS_PER_IP}). Close one and try again.`;
     }
 
+    totalConnections += 1;
+    totalByIp.set(ip, totalPerIp + 1);
     if (refusal) {
-      log(`refused ${remote}: ${refusal}`);
-      // Lines before the SSH identification string are allowed by RFC 4253 4.2.
-      socket.end(`${refusal}\r\n`);
-      setTimeout(() => socket.destroy(), 1000).unref();
-      return;
+      log(`refusing ${remote}: ${refusal}`);
+    } else {
+      openConnections += 1;
+      connectionsByIp.set(ip, perIp + 1);
     }
 
-    openConnections += 1;
-    connectionsByIp.set(ip, perIp + 1);
-
-    if (HANDSHAKE_TIMEOUT_MS) {
-      pendingHandshakes.set(
-        remote,
-        setTimeout(() => {
-          log(`client ${remote} did not authenticate within ${formatDuration(HANDSHAKE_TIMEOUT_MS)}, dropping`);
+    // Refusal connections get a short, fixed lifetime. Normal ones must authenticate in time.
+    const timeoutMs = refusal ? REFUSAL_TIMEOUT_MS : HANDSHAKE_TIMEOUT_MS;
+    const timer = timeoutMs
+      ? setTimeout(() => {
+          if (!refusal) log(`client ${remote} did not authenticate within ${formatDuration(timeoutMs)}, dropping`);
           socket.destroy();
-        }, HANDSHAKE_TIMEOUT_MS),
-      );
-    }
+        }, timeoutMs)
+      : null;
+    connections.set(remote, { refusal, timer });
 
     socket.once("close", () => {
-      openConnections -= 1;
-      const remaining = (connectionsByIp.get(ip) || 1) - 1;
-      if (remaining > 0) connectionsByIp.set(ip, remaining);
-      else connectionsByIp.delete(ip);
-      clearTimeout(pendingHandshakes.get(remote));
-      pendingHandshakes.delete(remote);
+      clearTimeout(timer);
+      connections.delete(remote);
+      totalConnections -= 1;
+      decrement(totalByIp, ip);
+      if (!refusal) {
+        openConnections -= 1;
+        decrement(connectionsByIp, ip);
+      }
     });
 
     server.injectSocket(socket);

@@ -41,6 +41,9 @@ Environment variables:
 - `HOST_KEY`: SSH host key PEM contents; overrides `HOST_KEY_PATH` when set (literal `\n` escapes are allowed)
 - `MAX_CONNECTIONS`: global cap on open connections, default `50`
 - `MAX_CONNECTIONS_PER_IP`: cap per client IP, default `3`
+- `HARD_MAX_CONNECTIONS`: absolute global ceiling, default `2 x MAX_CONNECTIONS` (`100`)
+- `HARD_MAX_CONNECTIONS_PER_IP`: absolute per-IP ceiling, default `MAX_CONNECTIONS_PER_IP + 3` (`6`)
+- `REFUSAL_TIMEOUT_SECONDS`: lifetime of a refused connection, default `5`
 - `MAX_SESSIONS_PER_CLIENT`: SSH sessions allowed on one connection, default `2`
 - `IDLE_TIMEOUT_SECONDS`: close a session after this long without input, default `300`
 - `HANDSHAKE_TIMEOUT_SECONDS`: drop connections that have not authenticated in time, default `20`
@@ -49,7 +52,9 @@ Environment variables:
 
 Setting any of the limit or timeout variables to `0` disables it.
 
-Connections over a cap are refused before the SSH handshake. On SIGTERM the server stops accepting connections, tells open sessions it is restarting, and exits.
+A connection over `MAX_CONNECTIONS` or `MAX_CONNECTIONS_PER_IP` still completes the SSH handshake, so the visitor sees a friendly message in their `ssh` output (for both `ssh host` and `ssh -T host cmd`). The connection then exits with status 1. Refused connections render no UI and are closed after `REFUSAL_TIMEOUT_SECONDS`. Above the hard ceilings, connections are dropped at the TCP level with no SSH work at all, so a flood cannot force unlimited key exchanges.
+
+On SIGTERM the server stops accepting connections, tells open sessions it is restarting, and exits.
 
 ## Docker
 
