@@ -12,3 +12,4 @@ Dockerfile
 README.md
 *.pem
 host_rsa*
+test

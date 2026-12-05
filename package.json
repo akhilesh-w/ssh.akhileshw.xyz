@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "SSH_PORT=2222 node src/server.js",
-    "check": "node --check src/server.js"
+    "test": "node --test --test-timeout=30000 test/",
+    "check": "node --check src/server.js && node --check src/session.js && node --check src/content.js && node --check src/terminal.js"
   },
   "engines": {
     "node": ">=20"

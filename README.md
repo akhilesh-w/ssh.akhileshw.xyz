@@ -14,20 +14,30 @@ npm run dev
 ssh localhost -p 2222
 ```
 
+## Pages
+
+- **Main**: intro, plus what I'm listening to (live from Last.fm via the site's `/api/now-playing`)
+- **Projects**: from `projects` in `portfolio.config.json`
+- **Writing**: latest blog posts, live from the site's `/api/search-index`
+- **Links**: from `links` in `portfolio.config.json`
+
+Links are clickable in terminals that support OSC 8 hyperlinks (iTerm2, WezTerm, kitty, GNOME Terminal, Windows Terminal, and others).
+
+Live content is fetched in the background and cached (posts every 30 minutes; now playing every minute, only while someone is connected). A slow or unreachable site never delays a visitor: pages show what is cached, or a short note.
+
 ## Controls
 
-- `h` / `l`, left / right, tab: move between Main and Links
-- `0` / `1`: jump to Main or Links
-- `j` / `k`, up / down: scroll long pages
+- `h` / `l`, left / right, tab: previous / next page
+- `0` to `3`: jump to a page
+- `j` / `k`, up / down: scroll; page up / page down / space: scroll a screen
 - `g` / `G`: scroll to top / bottom
+- space or enter on Main: skip the typing animation
 - `t`: switch theme
-- `q` or `ctrl+c`: quit
+- `q`, `esc`, `ctrl+c` or `ctrl+d`: quit
 
 ## Customize
 
-Edit `portfolio.config.json`.
-
-The server reloads content on restart. Keep `.data/host_rsa` persistent in production so visitors do not see a changed SSH host fingerprint on every deploy.
+Edit `portfolio.config.json`. It is re-read for every new visitor, so edits show up without a restart (a broken config keeps the server up and shows visitors a short "being updated" message). Keep `.data/host_rsa` persistent in production so visitors do not see a changed SSH host fingerprint on every deploy.
 
 ## Runtime
 
@@ -37,6 +47,8 @@ Environment variables:
 - `SSH_PORT`: bind port, default `2222`
 - `PORT`: fallback port if `SSH_PORT` is unset
 - `PORTFOLIO_CONFIG`: config path, default `portfolio.config.json`
+- `SITE_URL`: where live content comes from, default `https://akhileshw.xyz`
+- `LIVE_CONTENT`: set to `0` to turn off live posts and now playing
 - `HOST_KEY_PATH`: SSH host key path, default `.data/host_rsa` (`/data/host_rsa` in Docker). Generated on first start if missing.
 - `HOST_KEY`: SSH host key PEM contents; overrides `HOST_KEY_PATH` when set (literal `\n` escapes are allowed)
 - `MAX_CONNECTIONS`: global cap on open connections, default `50`
@@ -55,6 +67,13 @@ Setting any of the limit or timeout variables to `0` disables it.
 A connection over `MAX_CONNECTIONS` or `MAX_CONNECTIONS_PER_IP` still completes the SSH handshake, so the visitor sees a friendly message in their `ssh` output (for both `ssh host` and `ssh -T host cmd`). The connection then exits with status 1. Refused connections render no UI and are closed after `REFUSAL_TIMEOUT_SECONDS`. Above the hard ceilings, connections are dropped at the TCP level with no SSH work at all, so a flood cannot force unlimited key exchanges.
 
 On SIGTERM the server stops accepting connections, tells open sessions it is restarting, and exits.
+
+## Development
+
+```sh
+npm test        # unit tests + end-to-end tests over a real SSH connection
+npm run check   # syntax check
+```
 
 ## Docker
 

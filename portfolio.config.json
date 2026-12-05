@@ -9,7 +9,7 @@
   "tagline": "I build small, sharp software that feels fast, useful, and personal.",
   "intro": [
     "This is my SSH portfolio: no browser chrome, no page load budget, just a terminal-native visit.",
-    "Press 1 for links, t to switch themes, or q to leave."
+    "Press 1 for projects, 2 for writing, 3 for links, t to switch themes, or q to leave."
   ],
   "asciiArt": [
     "  ______   __        __        __ ",
@@ -22,7 +22,33 @@
     "$$ |  $$ |$$ | $$  |$$ |  $$ |$$ |",
     "$$/   $$/ $$/   $$/ $$/   $$/ $$/ "
   ],
-
+  "projects": [
+    {
+      "name": "akhileshw.xyz",
+      "url": "https://akhileshw.xyz",
+      "detail": "Personal site: writing, logs, bookshelf"
+    },
+    {
+      "name": "os.akhileshw.xyz",
+      "url": "https://os.akhileshw.xyz",
+      "detail": "My portfolio as a classic Mac OS desktop"
+    },
+    {
+      "name": "epoch",
+      "url": "https://github.com/akhilesh-w/epoch",
+      "detail": "Goal tracking app"
+    },
+    {
+      "name": "gemini-design-plugin",
+      "url": "https://github.com/akhilesh-w/gemini-design-plugin",
+      "detail": "Gemini CLI plugin"
+    },
+    {
+      "name": "dotfiles",
+      "url": "https://github.com/akhilesh-w/dotfiles",
+      "detail": "Arch Linux config"
+    }
+  ],
   "links": [
     {
       "label": "Website",
@@ -34,11 +60,11 @@
     },
     {
       "label": "LinkedIn",
-      "value": "http://linkedin.com/in/akhilesh-w"
+      "value": "https://linkedin.com/in/akhilesh-w"
     },
     {
       "label": "GitHub",
-      "value": "https://github.com/akhileshw"
+      "value": "https://github.com/akhilesh-w"
     },
     {
       "label": "Email",
