@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const net = require("node:net");
 const { Server } = require("ssh2");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -8,6 +9,33 @@ const CONFIG_PATH = path.resolve(ROOT, process.env.PORTFOLIO_CONFIG || "portfoli
 const HOST_KEY_PATH = path.resolve(ROOT, process.env.HOST_KEY_PATH || ".data/host_rsa");
 const SSH_HOST = process.env.SSH_HOST || "0.0.0.0";
 const SSH_PORT = Number(process.env.SSH_PORT || process.env.PORT || 2222);
+
+// Limits. A value of 0 disables the corresponding limit.
+const MAX_CONNECTIONS = envInt("MAX_CONNECTIONS", 50);
+const MAX_CONNECTIONS_PER_IP = envInt("MAX_CONNECTIONS_PER_IP", 3);
+const MAX_SESSIONS_PER_CLIENT = envInt("MAX_SESSIONS_PER_CLIENT", 2);
+const IDLE_TIMEOUT_MS = envInt("IDLE_TIMEOUT_SECONDS", 300) * 1000;
+const HANDSHAKE_TIMEOUT_MS = envInt("HANDSHAKE_TIMEOUT_SECONDS", 20) * 1000;
+const KEEPALIVE_INTERVAL_MS = envInt("KEEPALIVE_INTERVAL_SECONDS", 30) * 1000;
+const SHUTDOWN_GRACE_MS = envInt("SHUTDOWN_GRACE_SECONDS", 5) * 1000;
+
+function envInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+function formatDuration(ms) {
+  const minutes = Math.round(ms / 60000);
+  if (minutes >= 1) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  return `${seconds} second${seconds === 1 ? "" : "s"}`;
+}
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -196,6 +224,11 @@ function asArray(value) {
 }
 
 function ensureHostKey() {
+  // HOST_KEY may hold the PEM itself (e.g. from a secret store); "\n" escapes are allowed.
+  if (process.env.HOST_KEY) {
+    return Buffer.from(process.env.HOST_KEY.replace(/\\n/g, "\n"));
+  }
+
   if (fs.existsSync(HOST_KEY_PATH)) {
     return fs.readFileSync(HOST_KEY_PATH);
   }
@@ -211,6 +244,7 @@ function ensureHostKey() {
   });
 
   fs.writeFileSync(HOST_KEY_PATH, privateKey, { mode: 0o600 });
+  log(`Generated new host key at ${HOST_KEY_PATH}`);
   return Buffer.from(privateKey);
 }
 
@@ -220,9 +254,12 @@ function themeIndexFromConfig(config) {
 }
 
 class PortfolioSession {
-  constructor(stream, pty, config) {
+  constructor(stream, pty, config, options = {}) {
     this.stream = stream;
     this.config = config;
+    this.idleTimeoutMs = options.idleTimeoutMs || 0;
+    this.onClose = options.onClose || null;
+    this.idleTimer = null;
     this.cols = Math.max(40, Number(pty?.cols) || 80);
     this.rows = Math.max(16, Number(pty?.rows) || 24);
     this.page = 0;
@@ -252,7 +289,19 @@ class PortfolioSession {
     this.stream.on("error", () => this.close(false));
 
     this.timer = setInterval(() => this.tick(), 70);
+    this.resetIdle();
     this.render();
+  }
+
+  resetIdle() {
+    if (!this.idleTimeoutMs || this.closed) return;
+    if (this.idleTimer) {
+      this.idleTimer.refresh();
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.close(true, `No input for ${formatDuration(this.idleTimeoutMs)}, closing the session. Thanks for stopping by -- bye!`);
+    }, this.idleTimeoutMs);
   }
 
   resize(pty) {
@@ -283,6 +332,7 @@ class PortfolioSession {
   handleInput(chunk) {
     const input = chunk.toString("utf8");
     if (!input || this.closed) return;
+    this.resetIdle();
 
     for (const key of tokenizeInput(input)) {
       if (this.closed) break;
@@ -483,18 +533,25 @@ class PortfolioSession {
     this.scroll = clamp(this.scroll, 0, Math.max(0, contentLength - bodyHeight));
   }
 
-  close(sendMessage) {
+  close(sendMessage, message = "bye") {
     if (this.closed) return;
     this.closed = true;
     if (this.timer) clearInterval(this.timer);
+    if (this.idleTimer) clearTimeout(this.idleTimer);
 
-    if (sendMessage) {
-      this.stream.write(`${ANSI.clear}${ANSI.showCursor}${ANSI.mainScreen}${ANSI.reset}`);
-      this.stream.end("bye\r\n");
-    } else {
-      this.stream.write(`${ANSI.showCursor}${ANSI.mainScreen}${ANSI.reset}`);
-      this.stream.end();
+    try {
+      if (sendMessage) {
+        this.stream.write(`${ANSI.clear}${ANSI.showCursor}${ANSI.mainScreen}${ANSI.reset}`);
+        this.stream.end(`${message}\r\n`);
+      } else {
+        this.stream.write(`${ANSI.showCursor}${ANSI.mainScreen}${ANSI.reset}`);
+        this.stream.end();
+      }
+    } catch {
+      // The channel may already be gone; nothing left to tell the client.
     }
+
+    if (this.onClose) this.onClose();
   }
 }
 
@@ -519,14 +576,61 @@ function startServer() {
   const config = loadConfig();
   const hostKey = ensureHostKey();
 
-  const server = new Server({ hostKeys: [hostKey] }, (client) => {
+  const clients = new Set();
+  const apps = new Set();
+  const connectionsByIp = new Map();
+  const pendingHandshakes = new Map();
+  let openConnections = 0;
+  let shuttingDown = false;
+
+  const server = new Server({ hostKeys: [hostKey], keepaliveInterval: KEEPALIVE_INTERVAL_MS || undefined }, (client, info) => {
+    const remote = `${info.ip}:${info.port}`;
+    let sessionCount = 0;
+    let shellTimer = null;
+    clients.add(client);
+
+    client.on("error", (err) => {
+      log(`client ${remote} error: ${err.message}`);
+    });
+
+    client.on("close", () => {
+      clients.delete(client);
+      if (shellTimer) clearTimeout(shellTimer);
+    });
+
+    // Accepting any auth is intentional: this is a public portfolio.
     client.on("authentication", (ctx) => ctx.accept());
 
     client.on("ready", () => {
-      client.on("session", (accept) => {
+      clearTimeout(pendingHandshakes.get(remote));
+      pendingHandshakes.delete(remote);
+
+      // Authenticated clients that never open a shell (e.g. `ssh -N`) should not hold a slot forever.
+      if (IDLE_TIMEOUT_MS) {
+        shellTimer = setTimeout(() => {
+          log(`client ${remote} opened no shell within ${formatDuration(IDLE_TIMEOUT_MS)}, disconnecting`);
+          client.end();
+        }, IDLE_TIMEOUT_MS);
+      }
+
+      client.on("session", (accept, reject) => {
+        if (shuttingDown || (MAX_SESSIONS_PER_CLIENT && sessionCount >= MAX_SESSIONS_PER_CLIENT)) {
+          reject();
+          return;
+        }
+        sessionCount += 1;
+
         const session = accept();
         let pty = { cols: 80, rows: 24, term: "xterm-256color" };
         let app = null;
+
+        session.on("error", (err) => {
+          log(`session ${remote} error: ${err.message}`);
+        });
+
+        session.on("close", () => {
+          sessionCount -= 1;
+        });
 
         session.on("pty", (acceptPty, rejectPty, info) => {
           pty = {
@@ -534,7 +638,7 @@ function startServer() {
             rows: info.rows || pty.rows,
             term: info.term || pty.term,
           };
-          acceptPty();
+          if (acceptPty) acceptPty();
         });
 
         session.on("window-change", (acceptResize, rejectResize, info) => {
@@ -544,17 +648,33 @@ function startServer() {
             term: pty.term,
           };
           if (app) app.resize(pty);
-          acceptResize();
+          if (acceptResize) acceptResize();
         });
 
         session.on("shell", (acceptShell) => {
           const stream = acceptShell();
-          app = new PortfolioSession(stream, pty, loadConfig());
+          stream.on("error", (err) => {
+            log(`stream ${remote} error: ${err.message}`);
+          });
+
+          if (shellTimer) {
+            clearTimeout(shellTimer);
+            shellTimer = null;
+          }
+
+          app = new PortfolioSession(stream, pty, loadConfig(), {
+            idleTimeoutMs: IDLE_TIMEOUT_MS,
+            onClose: () => apps.delete(app),
+          });
+          apps.add(app);
           app.start();
         });
 
         session.on("exec", (acceptExec) => {
           const stream = acceptExec();
+          stream.on("error", (err) => {
+            log(`stream ${remote} error: ${err.message}`);
+          });
           stream.write("Interactive shell required. Try: ssh -t host\r\n");
           stream.exit(1);
           stream.end();
@@ -563,19 +683,105 @@ function startServer() {
     });
   });
 
-  server.listen(SSH_PORT, SSH_HOST, () => {
-    const address = server.address();
+  server.on("error", (err) => {
+    log(`ssh server error: ${err.message}`);
+  });
+
+  // Own the TCP listener so connection caps and the handshake timeout apply
+  // before any SSH work (key exchange) is done for a socket.
+  const listener = net.createServer((socket) => {
+    const ip = socket.remoteAddress || "unknown";
+    const remote = `${ip}:${socket.remotePort}`;
+    const perIp = connectionsByIp.get(ip) || 0;
+
+    socket.on("error", () => {
+      // Reported through the ssh2 client's error event once handed over.
+    });
+
+    let refusal = null;
+    if (shuttingDown) {
+      refusal = "Server is restarting, please try again in a moment.";
+    } else if (MAX_CONNECTIONS && openConnections >= MAX_CONNECTIONS) {
+      refusal = "Too many visitors right now, please try again in a minute.";
+    } else if (MAX_CONNECTIONS_PER_IP && perIp >= MAX_CONNECTIONS_PER_IP) {
+      refusal = `Too many connections from your address (max ${MAX_CONNECTIONS_PER_IP}). Close one and try again.`;
+    }
+
+    if (refusal) {
+      log(`refused ${remote}: ${refusal}`);
+      // Lines before the SSH identification string are allowed by RFC 4253 4.2.
+      socket.end(`${refusal}\r\n`);
+      setTimeout(() => socket.destroy(), 1000).unref();
+      return;
+    }
+
+    openConnections += 1;
+    connectionsByIp.set(ip, perIp + 1);
+
+    if (HANDSHAKE_TIMEOUT_MS) {
+      pendingHandshakes.set(
+        remote,
+        setTimeout(() => {
+          log(`client ${remote} did not authenticate within ${formatDuration(HANDSHAKE_TIMEOUT_MS)}, dropping`);
+          socket.destroy();
+        }, HANDSHAKE_TIMEOUT_MS),
+      );
+    }
+
+    socket.once("close", () => {
+      openConnections -= 1;
+      const remaining = (connectionsByIp.get(ip) || 1) - 1;
+      if (remaining > 0) connectionsByIp.set(ip, remaining);
+      else connectionsByIp.delete(ip);
+      clearTimeout(pendingHandshakes.get(remote));
+      pendingHandshakes.delete(remote);
+    });
+
+    server.injectSocket(socket);
+  });
+
+  listener.on("error", (err) => {
+    console.error(`Failed to listen on ${SSH_HOST}:${SSH_PORT}: ${err.message}`);
+    process.exit(1);
+  });
+
+  listener.listen(SSH_PORT, SSH_HOST, () => {
+    const address = listener.address();
     console.log(`SSH portfolio listening on ${address.address}:${address.port}`);
     console.log(`Connect locally with: ssh localhost -p ${address.port}`);
   });
 
-  const shutdown = () => {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1000).unref();
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`${signal} received, closing ${clients.size} connection(s)`);
+
+    listener.close();
+    for (const app of [...apps]) {
+      app.close(true, "The server is restarting. Thanks for stopping by -- bye!");
+    }
+    for (const client of clients) {
+      setTimeout(() => client.end(), 250).unref();
+    }
+
+    const finish = () => process.exit(0);
+    const waitForClients = setInterval(() => {
+      if (clients.size === 0) finish();
+    }, 100);
+    waitForClients.unref();
+    setTimeout(finish, SHUTDOWN_GRACE_MS || 1000).unref();
   };
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
+
+// Last resort: one misbehaving client must not take the whole portfolio down.
+process.on("uncaughtException", (err) => {
+  console.error(new Date().toISOString(), "uncaughtException:", err);
+});
+process.on("unhandledRejection", (reason) => {
+  console.error(new Date().toISOString(), "unhandledRejection:", reason);
+});
 
 startServer();
