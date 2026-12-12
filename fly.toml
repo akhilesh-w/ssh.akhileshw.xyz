@@ -1,0 +1,43 @@
+# Fly.io config for the SSH portfolio. See DEPLOY.md for the full steps.
+# `fly launch --copy-config --no-deploy` keeps this file and asks for a region.
+
+app = "akhileshw-ssh"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  SSH_PORT = "2222"
+  # Fly's proxy sends each visitor's real address in a PROXY header (handlers below),
+  # so the per-IP caps count visitors rather than the proxy.
+  PROXY_PROTOCOL = "1"
+
+# Raw TCP on port 22. This needs a dedicated IPv4 (fly ips allocate-v4): the shared
+# IPv4 only carries HTTP and TLS.
+[[services]]
+  protocol = "tcp"
+  internal_port = 2222
+  # Keep one machine always on: SSH visitors would otherwise wait for a cold start,
+  # and the live blog and now-playing cache would be lost each time.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 22
+    handlers = ["proxy_proto"]
+
+  # The app enforces its own caps (MAX_CONNECTIONS=50); Fly's limit sits just above.
+  [services.concurrency]
+    type = "connections"
+    soft_limit = 50
+    hard_limit = 110
+
+  [[services.tcp_checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

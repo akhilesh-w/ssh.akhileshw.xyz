@@ -51,6 +51,7 @@ Environment variables:
 - `LIVE_CONTENT`: set to `0` to turn off live posts and now playing
 - `HOST_KEY_PATH`: SSH host key path, default `.data/host_rsa` (`/data/host_rsa` in Docker). Generated on first start if missing.
 - `HOST_KEY`: SSH host key PEM contents; overrides `HOST_KEY_PATH` when set (literal `\n` escapes are allowed)
+- `PROXY_PROTOCOL`: set to `1` when a TCP proxy in front sends PROXY protocol v1 headers (Fly.io's `proxy_proto` handler), so the per-IP caps see real visitor addresses. Only enable it when every connection comes through that proxy.
 - `MAX_CONNECTIONS`: global cap on open connections, default `50`
 - `MAX_CONNECTIONS_PER_IP`: cap per client IP, default `3`
 - `HARD_MAX_CONNECTIONS`: absolute global ceiling, default `2 x MAX_CONNECTIONS` (`100`)
@@ -97,14 +98,6 @@ docker run -d -p 22:2222 -v /srv/ssh-portfolio:/data ssh-portfolio
 
 To edit content without rebuilding, mount your config: `-v $PWD/portfolio.config.json:/app/portfolio.config.json:ro`.
 
-## Deploy Notes
+## Deploy
 
-For a public domain like `hi.akhileshw.xyz`, point DNS at the host running this process and expose the selected SSH port.
-
-If the machine already runs OpenSSH on port `22`, either:
-
-- run this app on another port and share `ssh hi.akhileshw.xyz -p 2222`
-- put this app on a dedicated IP
-- route a subdomain through a TCP proxy that forwards port `22` to this app
-
-Use a process manager such as `systemd`, `pm2`, Docker, or your platform supervisor. Persist the host key (`.data/host_rsa`, or the `/data` volume in Docker).
+See [DEPLOY.md](DEPLOY.md). It covers Fly.io (recommended, with `fly.toml` in this repo) and a small VPS. Persist the host key wherever it runs: a `HOST_KEY` secret, `.data/host_rsa`, or the `/data` volume in Docker.

@@ -5,6 +5,7 @@ const net = require("node:net");
 const { Server } = require("ssh2");
 const { PortfolioSession, formatDuration } = require("./session");
 const { createLiveContent } = require("./content");
+const { readProxyHeader } = require("./proxy-protocol");
 
 const ROOT = path.resolve(__dirname, "..");
 
@@ -29,6 +30,10 @@ function readSettings(env = process.env) {
     port: Number(env.SSH_PORT || env.PORT || 2222),
     siteUrl: env.SITE_URL || "https://akhileshw.xyz",
     liveContent: env.LIVE_CONTENT !== "0",
+    // Set when a TCP proxy (e.g. Fly.io's proxy_proto handler) sends a PROXY v1 header.
+    // Only enable it if every connection comes through that proxy: a direct
+    // client could otherwise claim any address.
+    proxyProtocol: env.PROXY_PROTOCOL === "1",
     maxConnections,
     maxConnectionsPerIp: maxPerIp,
     maxSessionsPerClient: envInt(env, "MAX_SESSIONS_PER_CLIENT", 2),
@@ -190,8 +195,9 @@ function startServer(overrides = {}) {
   const server = new Server(
     { hostKeys: [hostKey], keepaliveInterval: settings.keepaliveIntervalMs || undefined },
     (client, info) => {
-      const remote = `${info.ip}:${info.port}`;
-      const meta = connections.get(remote);
+      const key = `${info.ip}:${info.port}`;
+      const meta = connections.get(key);
+      const remote = meta?.label || key;
 
       if (meta?.refusal) {
         handleRefusedClient(client, remote, meta.refusal);
@@ -309,14 +315,37 @@ function startServer(overrides = {}) {
   // Own the TCP listener so connection caps and the handshake timeout apply
   // before any SSH work is done for a socket.
   const listener = net.createServer((socket) => {
-    const ip = socket.remoteAddress || "unknown";
-    const remote = `${ip}:${socket.remotePort}`;
-    const perIp = connectionsByIp.get(ip) || 0;
-    const totalPerIp = totalByIp.get(ip) || 0;
-
     socket.on("error", () => {
       // Reported through the ssh2 client's error event once handed over.
     });
+
+    if (!settings.proxyProtocol) {
+      admit(socket, socket.remoteAddress || "unknown");
+      return;
+    }
+
+    readProxyHeader(socket, (err, clientIp) => {
+      if (err) {
+        if (!err.empty) log(`dropping ${socket.remoteAddress}:${socket.remotePort}: ${err.message}`);
+        socket.destroy();
+        return;
+      }
+      // The socket stays paused: ssh2 resumes it once its own reader is attached,
+      // so no SSH bytes are lost in between.
+      admit(socket, clientIp || socket.remoteAddress || "unknown");
+    });
+  });
+
+  // Applies the caps for one connection from `ip`, then hands it to ssh2.
+  function admit(socket, ip) {
+    // ssh2 identifies a connection by the socket's own address; behind a proxy that
+    // is the proxy's, so logs show the visitor's address alongside it.
+    const key = `${socket.remoteAddress}:${socket.remotePort}`;
+    const remote = ip === socket.remoteAddress ? key : `${ip} via ${key}`;
+    const perIp = connectionsByIp.get(ip) || 0;
+    const totalPerIp = totalByIp.get(ip) || 0;
+
+    if (socket.destroyed) return;
 
     if (
       shuttingDown ||
@@ -357,11 +386,11 @@ function startServer(overrides = {}) {
           socket.destroy();
         }, timeoutMs)
       : null;
-    connections.set(remote, { refusal, timer });
+    connections.set(key, { refusal, timer, label: remote });
 
     socket.once("close", () => {
       clearTimeout(timer);
-      connections.delete(remote);
+      connections.delete(key);
       totalConnections -= 1;
       decrement(totalByIp, ip);
       if (!refusal) {
@@ -371,7 +400,7 @@ function startServer(overrides = {}) {
     });
 
     server.injectSocket(socket);
-  });
+  }
 
   // Ends every session with a goodbye and stops listening. Resolves when all
   // clients are gone or the grace period runs out.

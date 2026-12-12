@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { tokenizeInput, stripAnsi, visibleLength, truncate, wrap, link, paint } = require("../src/terminal");
 const { timeAgo } = require("../src/content");
 const { linkTarget } = require("../src/session");
+const { parseProxyHeader } = require("../src/proxy-protocol");
 
 test("tokenizeInput keeps escape sequences whole", () => {
   assert.deepEqual(tokenizeInput("jk\x1b[A\x1b[B"), ["j", "k", "\x1b[A", "\x1b[B"]);
@@ -48,4 +49,14 @@ test("linkTarget turns emails and URLs into link targets", () => {
   assert.equal(linkTarget("hello@akhileshw.xyz"), "mailto:hello@akhileshw.xyz");
   assert.equal(linkTarget("https://akhileshw.xyz"), "https://akhileshw.xyz");
   assert.equal(linkTarget("not a link"), "");
+});
+
+test("parseProxyHeader reads PROXY v1 lines and rejects bad ones", () => {
+  assert.deepEqual(parseProxyHeader("PROXY TCP4 203.0.113.7 10.0.0.1 51234 22"), { ip: "203.0.113.7" });
+  assert.deepEqual(parseProxyHeader("PROXY TCP6 2001:db8::1 2001:db8::2 51234 22"), { ip: "2001:db8::1" });
+  assert.deepEqual(parseProxyHeader("PROXY UNKNOWN"), { ip: null });
+  assert.equal(parseProxyHeader("SSH-2.0-OpenSSH_9.8"), null);
+  assert.equal(parseProxyHeader("PROXY TCP4 2001:db8::1 10.0.0.1 1 22"), null);
+  assert.equal(parseProxyHeader("PROXY TCP4 203.0.113.7 10.0.0.1 99999 22"), null);
+  assert.equal(parseProxyHeader("PROXY TCP4 203.0.113.7 10.0.0.1 1"), null);
 });

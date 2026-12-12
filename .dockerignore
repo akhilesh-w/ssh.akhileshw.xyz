@@ -13,3 +13,6 @@ README.md
 *.pem
 host_rsa*
 test
+host_key*
+DEPLOY.md
+fly.toml

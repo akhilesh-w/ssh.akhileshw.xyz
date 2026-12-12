@@ -2,6 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { Client } = require("ssh2");
@@ -43,7 +44,8 @@ async function start(overrides = {}) {
   return running;
 }
 
-function connect(port, { cols = 100, rows = 30, exec = null } = {}) {
+// proxyHeader: a PROXY protocol line sent before SSH, as a TCP proxy in front would.
+function connect(port, { cols = 100, rows = 30, exec = null, proxyHeader = null } = {}) {
   return new Promise((resolve, reject) => {
     const client = new Client();
     let output = "";
@@ -116,9 +118,16 @@ function connect(port, { cols = 100, rows = 30, exec = null } = {}) {
       else client.shell({ cols, rows, term: "xterm-256color" }, onStream);
     });
 
+    let sock;
+    if (proxyHeader !== null) {
+      sock = net.connect(port, "127.0.0.1");
+      sock.write(proxyHeader);
+    }
+
     client.connect({
       host: "127.0.0.1",
       port,
+      sock,
       username: "visitor",
       password: "x",
       hostVerifier: () => true,
@@ -243,4 +252,32 @@ test("connections over the per-IP cap see a friendly refusal", async (t) => {
   await second.waitFor(() => second.closed);
   assert.match(second.text, /Too many connections from your address \(max 1\)/);
   first.end();
+});
+
+test("behind a PROXY protocol proxy, caps count the visitor's real address", async (t) => {
+  const running = await start({ proxyProtocol: true, maxConnectionsPerIp: 1, hardMaxConnectionsPerIp: 3 });
+  t.after(() => running.close());
+  const header = (ip) => `PROXY TCP4 ${ip} 127.0.0.1 40000 22\r\n`;
+
+  // Two visitors share the proxy's address but are counted separately.
+  const alice = await connect(running.port, { proxyHeader: header("203.0.113.7") });
+  const bob = await connect(running.port, { proxyHeader: header("198.51.100.4") });
+  await alice.waitFor(() => screenText(alice).includes("Akhilesh"));
+  await bob.waitFor(() => screenText(bob).includes("Akhilesh"));
+
+  // A second connection from Alice's address is over her cap.
+  const aliceAgain = await connect(running.port, { proxyHeader: header("203.0.113.7") });
+  await aliceAgain.waitFor(() => aliceAgain.closed);
+  assert.match(aliceAgain.text, /Too many connections from your address/);
+
+  alice.end();
+  bob.end();
+});
+
+test("with PROXY protocol on, connections without a valid header are dropped", async (t) => {
+  const running = await start({ proxyProtocol: true });
+  t.after(() => running.close());
+
+  await assert.rejects(connect(running.port));
+  await assert.rejects(connect(running.port, { proxyHeader: "PROXY TCP4 not-an-ip 127.0.0.1 1 22\r\n" }));
 });
